@@ -14,19 +14,15 @@ This separation means you can re-run gold without re-downloading or re-cleaning,
 
 ## TMY Limitations for Time Series Analysis
 
-TMY data is explicitly **not** a time series. Each month is selected from a different year to be "typical" for that month. This means:
-
-- No year-over-year trends (can't assess climate change impacts)
-- No multi-year extremes (can't size for worst-case)
-- December 31 → January 1 transition may have a discontinuity (different source years)
-
-For the weekly aggregation in this exercise, these limitations are acceptable — we're computing averages per week-of-year, which is exactly what TMY is designed for.
+TMY data is explicitly **not** a time series. Each month is selected from a different year to be "typical" for that month.
+It is almost an artificial P50, but that artificiality introduces "errors" given each month is selected independently.
+We can't analyse in-year trends or year on year trends. So a month to month P50 could be quite different in shape to a P50 or median year, even if the average generation were the same (i.e. if average insolation were X, monthly averages could look quite different).
 
 ## Data Validation: Using ETR/ETRN
 
 The TMY3 CSV includes extraterrestrial radiation columns (ETR for horizontal, ETRN for normal-to-sun). These are the theoretical maximum solar energy for each hour, calculated analytically from solar geometry — not modelled or measured. They represent how much energy arrives at the top of the atmosphere.
 
-The pipeline uses these as per-hour validation: if GHI exceeds ETR, or DNI exceeds ETRN, the irradiance value is physically impossible (more energy at ground level than at the top of the atmosphere). These are clamped and logged.
+Therefore if GHI exceeds ETR, or DNI exceeds ETRN, we have a data error. We have clamped and logged such instances.
 
 In this dataset:
 - **12,510 GHI readings** exceed ETR across 292 stations (worst: 552 W/m² excess)
@@ -41,12 +37,12 @@ ETR and ETRN are dropped after validation — they are not needed downstream.
 
 ## Cross-Column Consistency
 
-Cloud cover and precipitable water columns are not used in the pipeline, but were checked for consistency with irradiance values:
+Whilst we did not end up using cloud cover and precipitable water columns in the pipeline, they were used to flag consistency.
 
-- **78,821 rows** (0.9%) have high cloud cover (≥ 8/10), high moisture (> 3 cm precipitable water), but GHI > 500 W/m². Mostly explainable by breaks in cloud cover during the hour, but the volume suggests the cloud observations and irradiance models are not always consistent — they come from different data sources.
+- **78,821 rows** (0.9%) have high cloud cover (≥ 8/10), high moisture (> 3 cm precipitable water), but GHI > 500 W/m². Potentially explicable by breaks in cloud cover during the hour. The volume of incidents could suggest issues in marrying different data sources, suspicious but needs further investigation for confirmation.
 - **3 rows** have clear sky (≤ 1/10 cloud), summer noon, strong ETR, but GHI < 100 with DNI of zero. A modelling error at one station on one day.
 
-These are not clamped because the irradiance values are not physically impossible — just inconsistent with the meteorological observations. Clamping would require choosing which data source to trust.
+These are not clamped because the irradiance values are not physically impossible — just inconsistent with the meteorological observations. But they are flagged and would be a target for future investigations.
 
 ## Potential Extensions
 
@@ -55,13 +51,13 @@ If this were a production system, natural next steps would include:
 - **Use actual weather years** instead of TMY, for variability and extreme event analysis
 - **NSRDB integration** — swap TMY3 for satellite-derived data at 30-minute resolution
 - **Capacity factor calculation** — convert GHI to expected generation for a given panel tilt/azimuth
-- **Duck curve analysis** — overlay solar profiles with load shapes to identify net-load ramps
+- **Duck curve analysis** — overlay solar profiles with load shapes to identify load ramps/examine BESS integration and look at DC:AC ratios
 
 ---
 
 ## Stretch Goals (Beyond the Brief)
 
-The following were added beyond the exercise spec to demonstrate energy domain awareness.
+The following were added beyond the exercise spec.
 
 ### ISO/RTO Market Tagging
 
@@ -95,7 +91,7 @@ The exercise asks for weekly averages, but solar generation is dispatched and se
 Matching solar resource data to settlement intervals matters because:
 
 1. **Revenue estimation** — solar plant revenue depends on real-time prices at 5- or 15-minute intervals, not hourly averages. An hourly average can mask the intra-hour variability that affects pricing.
-2. **Dispatch modeling** — grid operators schedule generation at settlement resolution. Hourly data underestimates ramp rates.
+2. **Dispatch modelling** — grid operators schedule generation at settlement resolution. Hourly data underestimates ramp rates.
 3. **Storage co-optimization** — battery dispatch alongside solar needs sub-hourly profiles to capture arbitrage value.
 
 The pipeline produces `solar_market_resolution.parquet` with one sample station per ISO interpolated to its local market interval. This is a separate deliverable from the exercise spec — full interpolation would produce ~100M rows.
