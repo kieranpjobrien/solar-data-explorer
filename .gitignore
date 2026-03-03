@@ -1,0 +1,38 @@
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Data layers (too large for git)
+data/bronze/
+data/silver/
+
+# Source material (not for public repo)
+Exercise.md
+AboutTheDataset.md
+CHEATSHEET.md
+COMMIT_STRATEGY.md
+RenewMapIdeation.md
+CLAUDE.md
+docs/43156.pdf
+
+# Full output files (sample committed instead)
+data/gold/weekly_solar.json
+data/gold/market_resolution_summary.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.egg-info/
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
