@@ -1,12 +1,13 @@
 """Silver layer — clean and enrich TMY3 data.
 
 Reads raw CSVs from bronze, produces enriched Parquet:
-- solar_enriched.parquet — hourly data with station metadata
+- solar_enriched.parquet — hourly data with station metadata, validated
 
 Key data challenges handled:
 - TMY3 uses "24:00" for midnight (invalid in standard time parsing)
 - Column names vary across TMY3 versions — uses fallback mapping
 - Date/time stored as separate string columns that need combining
+- Some hourly irradiance readings exceed physical limits — clamped
 """
 
 from pathlib import Path
@@ -25,6 +26,9 @@ COLUMN_MAP = {
     # Solar irradiance
     "GHI (W/m^2)": "ghi",
     "DNI (W/m^2)": "dni",
+    # Extraterrestrial radiation — used for per-hour validation, then dropped
+    "ETR (W/m^2)": "etr",
+    "ETRN (W/m^2)": "etrn",
     # Station identifier — actual column name in the Kaggle TMY3 dataset
     "station_number": "station_id",
     # Alternate names (other TMY3 versions)
@@ -65,7 +69,7 @@ def _read_weather_data(bronze_dir: Path) -> pl.LazyFrame:
     rename_map = _discover_columns(all_columns, COLUMN_MAP)
 
     # Determine which raw columns we need
-    needed_canonical = {"date_str", "time_str", "ghi", "dni", "station_id"}
+    needed_canonical = {"date_str", "time_str", "ghi", "dni", "etr", "etrn", "station_id"}
     raw_cols_to_read = [raw for raw, canon in rename_map.items() if canon in needed_canonical]
 
     if not raw_cols_to_read:
@@ -113,10 +117,12 @@ def _read_weather_data(bronze_dir: Path) -> pl.LazyFrame:
     lf = lf.with_columns(
         pl.col("ghi").cast(pl.Float64),
         pl.col("dni").cast(pl.Float64),
+        pl.col("etr").cast(pl.Float64),
+        pl.col("etrn").cast(pl.Float64),
         pl.col("station_id").cast(pl.Utf8),
     )
 
-    return lf.select(["station_id", "timestamp", "ghi", "dni"])
+    return lf.select(["station_id", "timestamp", "ghi", "dni", "etr", "etrn"])
 
 
 def _read_station_metadata(bronze_dir: Path) -> pl.LazyFrame:
@@ -137,8 +143,85 @@ def _read_station_metadata(bronze_dir: Path) -> pl.LazyFrame:
     return lf.select(select_cols)
 
 
+def _validate_and_clamp(df: pl.DataFrame) -> pl.DataFrame:
+    """Validate hourly irradiance and clamp physically impossible values.
+
+    Two levels of validation:
+    1. Per-hour: GHI must not exceed ETR (extraterrestrial horizontal radiation)
+       and DNI must not exceed ETRN (extraterrestrial normal radiation) for that
+       hour. These are the theoretical maxima based on solar geometry — more
+       energy can't reach the ground than arrives at the top of the atmosphere.
+    2. Absolute: GHI capped at 1200 W/m² (clear-sky ground max), DNI capped
+       at 1361 W/m² (solar constant).
+
+    Values that fail are clamped and logged. ETR/ETRN columns are dropped
+    after validation — they're not needed downstream.
+    """
+    GHI_ABS_LIMIT = 1200  # clear-sky maximum at ground level
+    DNI_ABS_LIMIT = 1361  # solar constant (top of atmosphere)
+
+    print("  silver: validating hourly irradiance values...")
+
+    # --- Per-hour validation against extraterrestrial radiation ---
+    # Only check rows where ETR/ETRN > 0 (daytime hours)
+    ghi_over_etr = df.filter((pl.col("etr") > 0) & (pl.col("ghi") > pl.col("etr")))
+    dni_over_etrn = df.filter((pl.col("etrn") > 0) & (pl.col("dni") > pl.col("etrn")))
+
+    if len(ghi_over_etr) > 0:
+        n_stations = ghi_over_etr["station_id"].n_unique()
+        max_excess = (ghi_over_etr["ghi"] - ghi_over_etr["etr"]).max()
+        print(f"  silver: {len(ghi_over_etr):,} GHI readings exceed ETR "
+              f"(across {n_stations} stations, worst excess: {max_excess:.0f} W/m²)")
+    if len(dni_over_etrn) > 0:
+        n_stations = dni_over_etrn["station_id"].n_unique()
+        max_excess = (dni_over_etrn["dni"] - dni_over_etrn["etrn"]).max()
+        print(f"  silver: {len(dni_over_etrn):,} DNI readings exceed ETRN "
+              f"(across {n_stations} stations, worst excess: {max_excess:.0f} W/m²)")
+
+    # Clamp GHI to ETR and DNI to ETRN where ETR/ETRN > 0
+    df = df.with_columns(
+        pl.when(pl.col("etr") > 0)
+        .then(pl.min_horizontal("ghi", "etr"))
+        .otherwise(pl.col("ghi"))
+        .alias("ghi"),
+        pl.when(pl.col("etrn") > 0)
+        .then(pl.min_horizontal("dni", "etrn"))
+        .otherwise(pl.col("dni"))
+        .alias("dni"),
+    )
+
+    # --- Absolute limits (catches nighttime hours where ETR is zero) ---
+    bad_ghi_abs = df.filter(pl.col("ghi") > GHI_ABS_LIMIT)
+    bad_dni_abs = df.filter(pl.col("dni") > DNI_ABS_LIMIT)
+    if len(bad_ghi_abs) > 0 or len(bad_dni_abs) > 0:
+        print(f"  silver: also clamping {len(bad_ghi_abs)} GHI and {len(bad_dni_abs)} DNI "
+              f"readings above absolute limits ({GHI_ABS_LIMIT}/{DNI_ABS_LIMIT} W/m²)")
+        df = df.with_columns(
+            pl.col("ghi").clip(upper_bound=GHI_ABS_LIMIT),
+            pl.col("dni").clip(upper_bound=DNI_ABS_LIMIT),
+        )
+
+    if len(ghi_over_etr) == 0 and len(dni_over_etrn) == 0:
+        print("  silver: all hourly values within physical limits")
+
+    # --- Null check ---
+    null_ghi = df.filter(pl.col("ghi").is_null()).height
+    null_dni = df.filter(pl.col("dni").is_null()).height
+    total = len(df)
+    if null_ghi > 0 or null_dni > 0:
+        print(f"  silver: null values — GHI: {null_ghi}/{total} ({null_ghi/total*100:.2f}%), "
+              f"DNI: {null_dni}/{total} ({null_dni/total*100:.2f}%)")
+    else:
+        print(f"  silver: no null irradiance values in {total:,} rows")
+
+    # Drop ETR/ETRN — used for validation only, not needed downstream
+    df = df.drop(["etr", "etrn"])
+
+    return df
+
+
 def run() -> Path:
-    """Execute silver layer: clean and enrich. Returns silver dir."""
+    """Execute silver layer: clean, enrich, validate. Returns silver dir."""
     SILVER_DIR.mkdir(parents=True, exist_ok=True)
 
     # Step 1: Read and join
@@ -158,6 +241,9 @@ def run() -> Path:
     n_stations = enriched_df["station_id"].n_unique()
     n_rows = len(enriched_df)
     print(f"  silver: {n_rows:,} hourly rows across {n_stations} stations")
+
+    # Step 2: Validate and clamp physically impossible values
+    enriched_df = _validate_and_clamp(enriched_df)
 
     # Write hourly enriched data
     hourly_path = SILVER_DIR / "solar_enriched.parquet"

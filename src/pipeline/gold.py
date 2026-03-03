@@ -98,25 +98,38 @@ def _smoke_test(stations: list[dict]) -> None:
         print("  WARNING: no stations in output!")
         return
 
-    # Check a sample station
-    sample = stations[len(stations) // 2]
-    print(f"  sample station: {sample['id']} — {sample['site_name']}")
-    print(f"  coordinates: {sample['coordinates']}")
-    print(f"  weeks: {len(sample['data'])}")
+    # Validate every station
+    warnings = []
+    for s in stations:
+        sid = s["id"]
 
-    if sample["data"]:
-        ghis = [d["ghi"] for d in sample["data"] if d["ghi"] is not None]
-        dnis = [d["dni"] for d in sample["data"] if d["dni"] is not None]
+        if None in s["coordinates"]:
+            warnings.append(f"  {sid}: null coordinates")
+
+        if not s["data"]:
+            warnings.append(f"  {sid}: no data rows")
+            continue
+
+        ghis = [d["ghi"] for d in s["data"] if d["ghi"] is not None]
+        dnis = [d["dni"] for d in s["data"] if d["dni"] is not None]
+
         if ghis:
-            print(f"  GHI range: {min(ghis):.1f} – {max(ghis):.1f} W/m²")
-        if dnis:
-            print(f"  DNI range: {min(dnis):.1f} – {max(dnis):.1f} W/m²")
+            max_ghi = max(ghis)
+            if max_ghi > 1200:
+                warnings.append(f"  {sid}: max GHI {max_ghi:.1f} exceeds physical limit (~1200 W/m²)")
+            elif max_ghi < 50:
+                warnings.append(f"  {sid}: max GHI {max_ghi:.1f} seems unusually low")
 
-        # Physical reasonableness check
-        max_ghi = max(ghis) if ghis else 0
-        if max_ghi > 1200:
-            print(f"  WARNING: max GHI {max_ghi} exceeds physical limit (~1200 W/m²)")
-        elif max_ghi < 50:
-            print(f"  WARNING: max GHI {max_ghi} seems unusually low")
-        else:
-            print("  GHI values look physically reasonable")
+        if dnis:
+            max_dni = max(dnis)
+            if max_dni > 1200:
+                warnings.append(f"  {sid}: max DNI {max_dni:.1f} exceeds physical limit (~1200 W/m²)")
+            elif max_dni < 50:
+                warnings.append(f"  {sid}: max DNI {max_dni:.1f} seems unusually low")
+
+    if warnings:
+        print(f"  {len(warnings)} warnings:")
+        for w in warnings:
+            print(w)
+    else:
+        print(f"  all {len(stations)} stations passed — valid coordinates, GHI/DNI in range")
