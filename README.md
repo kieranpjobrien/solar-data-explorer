@@ -19,7 +19,7 @@ The pipeline follows a **medallion architecture** (bronze → silver → gold):
 
 1. **Bronze** — Downloads raw TMY3 data from Kaggle (~1.77 GB, 8.9M rows across 1,020 stations)
 2. **Silver** — Constructs datetimes from separate date/time string columns, handles the TMY3 "24:00" midnight edge case, joins station metadata (name, coordinates, state), writes enriched Parquet
-3. **Gold** — Computes weekly average GHI and DNI per station → `data/gold/weekly_solar.json`
+3. **Gold** — Computes weekly average GHI and DNI per station → `data/gold/weekly_solar.json`. Runs a smoke test across all 1,020 stations to validate output.
 
 ## Output Format
 
@@ -47,6 +47,16 @@ src/pipeline/
 ├── gold.py                # Weekly aggregation → JSON
 └── market_intervals.py    # US state → ISO/RTO region mapping
 ```
+
+## Beyond the Brief
+
+The core deliverable is the weekly JSON. As a stretch goal, the pipeline also demonstrates energy market awareness:
+
+- **ISO/RTO tagging** — each station is mapped to its electricity market region (CAISO, ERCOT, PJM, etc.) based on state
+- **Settlement-interval resampling** — one sample station per ISO is interpolated to the market's real-time settlement interval (5 or 15 minutes)
+- **Market resolution output** — `data/gold/market_resolution_sample.json` includes ISO region metadata
+
+See [docs/design_notes.md](docs/design_notes.md) for detailed domain reasoning.
 
 ## Prerequisites
 

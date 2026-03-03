@@ -1,18 +1,24 @@
-"""Silver layer — clean and enrich TMY3 data.
+"""Silver layer — clean, enrich, and tag TMY3 data with market context.
 
-Reads raw CSVs from bronze, produces enriched Parquet:
-- solar_enriched.parquet — hourly data with station metadata, validated
+Reads raw CSVs from bronze, produces two Parquet files:
+1. solar_enriched.parquet — hourly data with station metadata + ISO region tags
+2. solar_market_resolution.parquet — interpolated to settlement-interval resolution
 
 Key data challenges handled:
 - TMY3 uses "24:00" for midnight (invalid in standard time parsing)
 - Column names vary across TMY3 versions — uses fallback mapping
 - Date/time stored as separate string columns that need combining
-- Some hourly irradiance readings exceed physical limits — clamped
 """
 
 from pathlib import Path
 
 import polars as pl
+
+from pipeline.market_intervals import (
+    ISO_SETTLEMENT_MINUTES,
+    STATE_TO_ISO,
+    get_settlement_minutes,
+)
 
 BRONZE_DIR = Path("data/bronze")
 SILVER_DIR = Path("data/silver")
@@ -143,6 +149,83 @@ def _read_station_metadata(bronze_dir: Path) -> pl.LazyFrame:
     return lf.select(select_cols)
 
 
+def _tag_iso_regions(lf: pl.LazyFrame) -> pl.LazyFrame:
+    """Add iso_region and settlement_interval_min columns based on state."""
+    # Build mapping expressions
+    state_iso_expr = pl.col("state").replace_strict(
+        STATE_TO_ISO, default="NONE"
+    ).alias("iso_region")
+
+    lf = lf.with_columns(state_iso_expr)
+
+    lf = lf.with_columns(
+        pl.col("iso_region")
+        .replace_strict(
+            {k: str(v) for k, v in ISO_SETTLEMENT_MINUTES.items()},
+            default="60",
+        )
+        .cast(pl.Int32)
+        .alias("settlement_interval_min")
+    )
+
+    return lf
+
+
+def _interpolate_sample_stations(df: pl.DataFrame, output_path: Path) -> None:
+    """Interpolate a sample of stations to market settlement intervals.
+
+    Picks one representative station per ISO region to demonstrate the
+    capability without producing a ~100M row dataset. In production,
+    you'd run this as a batch job or stream to partitioned Parquet.
+    """
+    canonical_cols = df.columns
+    results = []
+
+    # Pick one station per ISO region (the first alphabetically)
+    sample_stations = (
+        df.select(["station_id", "iso_region", "settlement_interval_min"])
+        .unique(subset=["station_id"])
+        .sort("station_id")
+        .group_by("iso_region")
+        .first()
+    )
+
+    station_ids = sample_stations["station_id"].to_list()
+    print(f"  silver: interpolating {len(station_ids)} sample stations (one per ISO region)...")
+
+    for sid in station_ids:
+        group = df.filter(pl.col("station_id") == sid).sort("timestamp")
+        interval_min = group["settlement_interval_min"][0]
+
+        if interval_min >= 60:
+            results.append(group.select(canonical_cols))
+            continue
+
+        upsampled = (
+            group
+            .upsample("timestamp", every=f"{interval_min}m")
+            .with_columns(
+                pl.col("ghi").interpolate(),
+                pl.col("dni").interpolate(),
+            )
+            .with_columns(
+                pl.col("station_id").forward_fill(),
+                pl.col("site_name").forward_fill(),
+                pl.col("state").forward_fill(),
+                pl.col("lat").forward_fill(),
+                pl.col("lon").forward_fill(),
+                pl.col("iso_region").forward_fill(),
+                pl.col("settlement_interval_min").forward_fill(),
+            )
+            .select(canonical_cols)
+        )
+        results.append(upsampled)
+
+    result = pl.concat(results)
+    result.write_parquet(output_path)
+    print(f"  silver: sample has {len(result):,} rows across {len(station_ids)} stations")
+
+
 def _validate_and_clamp(df: pl.DataFrame) -> pl.DataFrame:
     """Validate hourly irradiance and clamp physically impossible values.
 
@@ -221,7 +304,7 @@ def _validate_and_clamp(df: pl.DataFrame) -> pl.DataFrame:
 
 
 def run() -> Path:
-    """Execute silver layer: clean, enrich, validate. Returns silver dir."""
+    """Execute silver layer: clean, enrich, tag, interpolate. Returns silver dir."""
     SILVER_DIR.mkdir(parents=True, exist_ok=True)
 
     # Step 1: Read and join
@@ -234,7 +317,11 @@ def run() -> Path:
     print("  silver: joining weather + metadata...")
     enriched_lf = weather_lf.join(meta_lf, on="station_id", how="left")
 
-    # Collect to DataFrame for writing
+    # Step 2: Tag ISO regions
+    print("  silver: tagging ISO/RTO regions...")
+    enriched_lf = _tag_iso_regions(enriched_lf)
+
+    # Collect to DataFrame for writing and interpolation
     print("  silver: collecting enriched data...")
     enriched_df = enriched_lf.collect()
 
@@ -242,12 +329,19 @@ def run() -> Path:
     n_rows = len(enriched_df)
     print(f"  silver: {n_rows:,} hourly rows across {n_stations} stations")
 
-    # Step 2: Validate and clamp physically impossible values
+    # Step 2.5: Validate and clamp physically impossible values
     enriched_df = _validate_and_clamp(enriched_df)
 
     # Write hourly enriched data
     hourly_path = SILVER_DIR / "solar_enriched.parquet"
     enriched_df.write_parquet(hourly_path)
     print(f"  silver: wrote {hourly_path} ({hourly_path.stat().st_size / 1e6:.1f} MB)")
+
+    # Step 3: Market-resolution interpolation (sample — one station per ISO)
+    # Full interpolation would produce ~100M rows; sample demonstrates the approach.
+    print("  silver: interpolating sample stations to market settlement intervals...")
+    market_path = SILVER_DIR / "solar_market_resolution.parquet"
+    _interpolate_sample_stations(enriched_df, market_path)
+    print(f"  silver: wrote {market_path} ({market_path.stat().st_size / 1e6:.1f} MB)")
 
     return SILVER_DIR

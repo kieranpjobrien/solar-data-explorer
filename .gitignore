@@ -15,8 +15,7 @@ COMMIT_STRATEGY.md
 RenewMapIdeation.md
 CLAUDE.md
 docs/43156.pdf
-.gitignore.full
-design_notes.md.full
+*.full
 
 
 # Full output files (sample committed instead)
